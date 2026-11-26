@@ -58,6 +58,9 @@
                 <button onclick="togglePlayback()" class="w-12 h-12 rounded-full bg-emerald-500 text-slate-950 flex items-center justify-center hover:bg-emerald-400 transition active:scale-95">
                     <i id="playIcon" class="fa-solid fa-pause"></i>
                 </button>
+                <button onclick="replayClip()" title="Repetir el trozo" class="w-12 h-12 rounded-full bg-slate-800 text-slate-200 flex items-center justify-center hover:bg-slate-700 transition active:scale-95">
+                    <i class="fa-solid fa-rotate-left"></i>
+                </button>
                 <span class="text-xs text-slate-400">Suena en tu app de Spotify</span>
             </div>
 
@@ -123,8 +126,13 @@
         let accessToken = localStorage.getItem(TOKEN_KEY) || null;
         let clientId = localStorage.getItem('spotify_client_id') || '';
 
-        // Punto de la canción donde empieza: 0 = inicio, 0.25 = al 25 % de su duración, etc.
-        const JUMP_OPTIONS = [0, 0.25, 0.40];
+        // Dónde empieza cada canción: 0 = inicio, 0.25 = al 25 % de su duración, 'auto' = estribillo según la letra
+        const JUMP_OPTIONS = [0, 0.25, 0.40, 'auto'];
+
+        // Duración del trozo: la canción se pausa sola pasado este tiempo (en milisegundos)
+        const CLIP_MS = 20000;
+        let clipTimer = null;
+        let clipStartMs = 0; // desde dónde empezó el trozo, para poder repetirlo
         let jumpIndex = 0;
         try {
             jumpIndex = Math.min(parseInt(localStorage.getItem('jump_index') || '0', 10) || 0, JUMP_OPTIONS.length - 1);
@@ -296,42 +304,246 @@
             jumpIndex = (jumpIndex + 1) % JUMP_OPTIONS.length;
             try { localStorage.setItem('jump_index', String(jumpIndex)); } catch (e) {}
             updateJumpLabel();
-            statusLabel.innerText = jumpIndex === 0
+            const opt = JUMP_OPTIONS[jumpIndex];
+            statusLabel.innerText = opt === 0
                 ? "Las canciones empezarán desde el principio."
-                : `Las canciones empezarán al ${Math.round(JUMP_OPTIONS[jumpIndex] * 100)}% de su duración. Pulsa siguiente.`;
+                : opt === 'auto'
+                    ? "Buscará el estribillo en la letra (si no la encuentra, salta al 25%). Pulsa siguiente."
+                    : `Las canciones empezarán al ${Math.round(opt * 100)}% de su duración. Pulsa siguiente.`;
         }
 
         function updateJumpLabel() {
             const label = document.getElementById('jumpLabel');
             const btn = document.getElementById('jumpBtn');
             const active = jumpIndex !== 0;
-            label.innerText = active ? Math.round(JUMP_OPTIONS[jumpIndex] * 100) + '%' : 'Inicio';
+            label.innerText = !active
+                ? 'Inicio'
+                : (JUMP_OPTIONS[jumpIndex] === 'auto' ? 'Auto' : Math.round(JUMP_OPTIONS[jumpIndex] * 100) + '%');
             btn.classList.toggle('bg-amber-500', active);
             btn.classList.toggle('text-slate-950', active);
             btn.classList.toggle('bg-slate-800', !active);
             btn.classList.toggle('text-slate-200', !active);
         }
 
-        // Si la canción acaba de empezar, salta al punto elegido
+        // ---------- Detección del estribillo a partir de la letra sincronizada (LRCLIB) ----------
+
+        async function fetchJson(url, ms) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), ms);
+            try {
+                const res = await fetch(url, { signal: ctrl.signal });
+                if (!res.ok) return null;
+                return await res.json();
+            } catch (e) {
+                return null;
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        // Quita "(Remastered 2011)", "- Live", etc. para que la búsqueda encuentre la letra
+        function cleanTitle(name) {
+            const cleaned = name
+                .replace(/\s*[\(\[].*?[\)\]]\s*/g, ' ')
+                .replace(/\s+-\s+.*$/, '')
+                .trim();
+            return cleaned || name;
+        }
+
+        function normalizeLine(s) {
+            return s.toLowerCase()
+                .normalize('NFD')
+                .replace(/\p{M}/gu, '')
+                .replace(/[^\p{L}\p{N}\s]/gu, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+        }
+
+        // Devuelve el milisegundo donde empieza el estribillo, o null si no se puede saber
+        function chorusFromLrc(lrc, durationMs) {
+            const lines = [];
+            for (const raw of lrc.split('\n')) {
+                const m = raw.match(/^((?:\[\d+:\d+(?:\.\d+)?\])+)\s*(.*)$/);
+                if (!m) continue;
+                const key = normalizeLine(m[2]);
+                if (!key) continue;
+                for (const ts of m[1].matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)) {
+                    lines.push({ t: (parseInt(ts[1], 10) * 60 + parseFloat(ts[2])) * 1000, key });
+                }
+            }
+            lines.sort((a, b) => a.t - b.t);
+
+            const counts = new Map();
+            for (const l of lines) counts.set(l.key, (counts.get(l.key) || 0) + 1);
+
+            // Ignora muletillas ("oh oh oh", "la la la") y líneas muy cortas
+            const usable = key => key.length >= 6 && new Set(key.split(' ')).size >= 2;
+
+            // La línea que más se repite suele ser el gancho del estribillo
+            let bestKey = null;
+            let bestCount = 1;
+            for (const [key, c] of counts) {
+                if (!usable(key) || c < 2) continue;
+                if (c > bestCount || (c === bestCount && bestKey && key.length > bestKey.length)) {
+                    bestKey = key;
+                    bestCount = c;
+                }
+            }
+            if (!bestKey) return null;
+
+            // Primera vez que aparece, retrocediendo hasta el inicio del estribillo
+            let i = lines.findIndex(l => l.key === bestKey);
+            const minRepeats = Math.max(2, bestCount - 1);
+            let back = 0;
+            while (i > 0 && back < 3
+                   && usable(lines[i - 1].key)
+                   && counts.get(lines[i - 1].key) >= minRepeats
+                   && lines[i].t - lines[i - 1].t <= 10000) {
+                i--;
+                back++;
+            }
+
+            const t = Math.max(0, lines[i].t - 500);
+            if (t > durationMs * 0.85) return null;
+            return t;
+        }
+
+        async function findChorusMs(track) {
+            const artist = track.artists?.[0]?.name || '';
+            const title = cleanTitle(track.name);
+            const durationSec = Math.round(track.duration_ms / 1000);
+            const q = `track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`;
+
+            // Búsqueda exacta y búsqueda amplia a la vez, para no esperar dos veces
+            const [exact, results] = await Promise.all([
+                fetchJson(`https://lrclib.net/api/get?${q}&duration=${durationSec}`, 4000),
+                fetchJson(`https://lrclib.net/api/search?${q}`, 4000)
+            ]);
+
+            let synced = exact && exact.syncedLyrics ? exact.syncedLyrics : null;
+            if (!synced && Array.isArray(results)) {
+                const candidates = results
+                    .filter(r => r.syncedLyrics && !r.instrumental && Math.abs((r.duration || 0) - durationSec) <= 6)
+                    .sort((a, b) => Math.abs(a.duration - durationSec) - Math.abs(b.duration - durationSec));
+                if (candidates.length) synced = candidates[0].syncedLyrics;
+            }
+            if (!synced) return null;
+            return chorusFromLrc(synced, track.duration_ms);
+        }
+
+        // ---------- Trozo de 20 s: pausa automática y botón para repetirlo ----------
+
+        function clearClipTimer() {
+            if (clipTimer) {
+                clearTimeout(clipTimer);
+                clipTimer = null;
+            }
+        }
+
+        function startClipTimer(ms) {
+            clearClipTimer();
+            clipTimer = setTimeout(async () => {
+                clipTimer = null;
+                try {
+                    const res = await fetch('https://api.spotify.com/v1/me/player/pause', {
+                        method: 'PUT',
+                        headers: { 'Authorization': `Bearer ${accessToken}` }
+                    });
+                    if (res.status === 401) { sessionExpired(); return; }
+                    if (res.ok || res.status === 204) {
+                        isPlaying = false;
+                        playIcon.className = 'fa-solid fa-play';
+                        statusLabel.innerText = `Pausa a los ${Math.round(CLIP_MS / 1000)} s. Pulsa ↺ para repetir el trozo.`;
+                    }
+                } catch (err) {
+                    console.error(err);
+                }
+            }, Math.max(1000, ms));
+        }
+
+        // Vuelve al principio del trozo y lo reproduce otra vez
+        async function replayClip() {
+            if (!accessToken) { toggleConfigModal(); return; }
+            clearClipTimer();
+            const auth = { 'Authorization': `Bearer ${accessToken}` };
+            try {
+                const seek = await fetch(`https://api.spotify.com/v1/me/player/seek?position_ms=${clipStartMs}`, {
+                    method: 'PUT',
+                    headers: auth
+                });
+                if (seek.status === 401) { sessionExpired(); return; }
+                if (!seek.ok) {
+                    statusLabel.innerText = `No se pudo volver al trozo (error ${seek.status}).`;
+                    return;
+                }
+                const play = await fetch('https://api.spotify.com/v1/me/player/play', {
+                    method: 'PUT',
+                    headers: auth
+                });
+                if (play.status === 401) { sessionExpired(); return; }
+                if (!play.ok) {
+                    statusLabel.innerText = `No se pudo reproducir (error ${play.status}).`;
+                    return;
+                }
+                isPlaying = true;
+                playIcon.className = 'fa-solid fa-pause';
+                statusLabel.innerText = "Repitiendo el trozo...";
+                startClipTimer(CLIP_MS);
+            } catch (err) {
+                console.error(err);
+                statusLabel.innerText = `Error: ${err.name} - ${err.message}`;
+            }
+        }
+
+        // Cuando empieza una canción nueva: salta al punto elegido y programa la pausa automática
         async function maybeJump(track, progressMs) {
-            const fraction = JUMP_OPTIONS[jumpIndex];
-            if (!fraction || !track.duration_ms) return;
-            if (progressMs != null && progressMs > 8000) return; // ya iba avanzada (por ejemplo, la moviste tú)
-            const target = Math.floor(track.duration_ms * fraction);
+            clearClipTimer();
+            clipStartMs = 0;
+            const alreadyPlayed = progressMs || 0;
+            if (alreadyPlayed > 8000) return; // ya iba avanzada (por ejemplo, la moviste tú): no la cortamos
+            const option = JUMP_OPTIONS[jumpIndex];
+            if (!option || !track.duration_ms) {
+                startClipTimer(CLIP_MS - alreadyPlayed);
+                return;
+            }
+            const base = "¿Qué canción es? Pulsa el ojo para desvelarla.";
+            let target;
+            if (option === 'auto') {
+                statusLabel.innerText = "Buscando el estribillo...";
+                const chorusMs = await findChorusMs(track);
+                if (track.id !== lastTrackId) return; // la canción cambió mientras buscaba
+                if (chorusMs != null) {
+                    target = chorusMs;
+                    statusLabel.innerText = base + " · Estribillo ✓";
+                } else {
+                    target = Math.floor(track.duration_ms * 0.25);
+                    statusLabel.innerText = base + " · Sin letra: salto al 25%";
+                }
+            } else {
+                target = Math.floor(track.duration_ms * option);
+            }
             try {
                 const res = await fetch(`https://api.spotify.com/v1/me/player/seek?position_ms=${target}`, {
                     method: 'PUT',
                     headers: { 'Authorization': `Bearer ${accessToken}` }
                 });
                 if (res.status === 401) { sessionExpired(); return; }
-                if (!res.ok) statusLabel.innerText = `No se pudo saltar en la canción (error ${res.status}).`;
+                if (res.ok) {
+                    clipStartMs = target;
+                    startClipTimer(CLIP_MS);
+                } else {
+                    statusLabel.innerText = `No se pudo saltar en la canción (error ${res.status}).`;
+                    startClipTimer(CLIP_MS - alreadyPlayed);
+                }
             } catch (err) {
                 console.error(err);
+                startClipTimer(CLIP_MS - alreadyPlayed);
             }
         }
 
         async function nextSong() {
             if (!accessToken) { toggleConfigModal(); return; }
+            clearClipTimer();
             statusLabel.innerText = "Pasando a la siguiente...";
             try {
                 const res = await fetch('https://api.spotify.com/v1/me/player/next', {
@@ -357,6 +569,7 @@
 
         async function togglePlayback() {
             if (!accessToken) { toggleConfigModal(); return; }
+            clearClipTimer(); // si pausas o reanudas tú, se desactiva el corte automático de este trozo
             const action = isPlaying ? 'pause' : 'play';
             try {
                 const res = await fetch(`https://api.spotify.com/v1/me/player/${action}`, {
