@@ -74,6 +74,10 @@
                 <button onclick="nextSong()" class="w-16 h-16 rounded-full bg-slate-800 text-slate-200 flex items-center justify-center hover:bg-slate-700 transition active:scale-95 shadow-md">
                     <i class="fa-solid fa-forward-step text-xl"></i>
                 </button>
+                <button id="jumpBtn" onclick="cycleJump()" class="w-16 h-16 rounded-full bg-slate-800 text-slate-200 flex flex-col items-center justify-center hover:bg-slate-700 transition active:scale-95 shadow-md">
+                    <i class="fa-solid fa-bolt text-lg"></i>
+                    <span id="jumpLabel" class="text-[10px] font-bold mt-0.5">Inicio</span>
+                </button>
                 <button id="revealBtn" onclick="revealSongDetails()" class="w-16 h-16 rounded-full bg-indigo-600 text-white flex items-center justify-center hover:bg-indigo-500 transition active:scale-95 shadow-md shadow-indigo-600/30">
                     <i id="revealIcon" class="fa-solid fa-eye text-xl"></i>
                 </button>
@@ -119,6 +123,13 @@
         let accessToken = localStorage.getItem(TOKEN_KEY) || null;
         let clientId = localStorage.getItem('spotify_client_id') || '';
 
+        // Punto de la canción donde empieza: 0 = inicio, 0.25 = al 25 % de su duración, etc.
+        const JUMP_OPTIONS = [0, 0.25, 0.40];
+        let jumpIndex = 0;
+        try {
+            jumpIndex = Math.min(parseInt(localStorage.getItem('jump_index') || '0', 10) || 0, JUMP_OPTIONS.length - 1);
+        } catch (e) {}
+
         const albumCover = document.getElementById('albumCover');
         const songInfo = document.getElementById('songInfo');
         const songTitle = document.getElementById('songTitle');
@@ -132,6 +143,7 @@
 
         window.onload = async () => {
             document.getElementById('clientIdInput').value = clientId;
+            updateJumpLabel();
 
             const urlParams = new URLSearchParams(window.location.search);
             const code = urlParams.get('code');
@@ -271,10 +283,50 @@
                     const date = track.album?.release_date;
                     releaseYear.innerText = "Año: " + (date ? date.split('-')[0] : 'N/A');
                     statusLabel.innerText = "¿Qué canción es? Pulsa el ojo para desvelarla.";
+                    maybeJump(track, data.progress_ms);
                 }
             } catch (err) {
                 console.error(err);
                 if (showMessages) statusLabel.innerText = `Error: ${err.name} - ${err.message}`;
+            }
+        }
+
+        // Cambia entre: empezar desde el principio / al 25 % / al 40 % de la canción
+        function cycleJump() {
+            jumpIndex = (jumpIndex + 1) % JUMP_OPTIONS.length;
+            try { localStorage.setItem('jump_index', String(jumpIndex)); } catch (e) {}
+            updateJumpLabel();
+            statusLabel.innerText = jumpIndex === 0
+                ? "Las canciones empezarán desde el principio."
+                : `Las canciones empezarán al ${Math.round(JUMP_OPTIONS[jumpIndex] * 100)}% de su duración. Pulsa siguiente.`;
+        }
+
+        function updateJumpLabel() {
+            const label = document.getElementById('jumpLabel');
+            const btn = document.getElementById('jumpBtn');
+            const active = jumpIndex !== 0;
+            label.innerText = active ? Math.round(JUMP_OPTIONS[jumpIndex] * 100) + '%' : 'Inicio';
+            btn.classList.toggle('bg-amber-500', active);
+            btn.classList.toggle('text-slate-950', active);
+            btn.classList.toggle('bg-slate-800', !active);
+            btn.classList.toggle('text-slate-200', !active);
+        }
+
+        // Si la canción acaba de empezar, salta al punto elegido
+        async function maybeJump(track, progressMs) {
+            const fraction = JUMP_OPTIONS[jumpIndex];
+            if (!fraction || !track.duration_ms) return;
+            if (progressMs != null && progressMs > 8000) return; // ya iba avanzada (por ejemplo, la moviste tú)
+            const target = Math.floor(track.duration_ms * fraction);
+            try {
+                const res = await fetch(`https://api.spotify.com/v1/me/player/seek?position_ms=${target}`, {
+                    method: 'PUT',
+                    headers: { 'Authorization': `Bearer ${accessToken}` }
+                });
+                if (res.status === 401) { sessionExpired(); return; }
+                if (!res.ok) statusLabel.innerText = `No se pudo saltar en la canción (error ${res.status}).`;
+            } catch (err) {
+                console.error(err);
             }
         }
 
