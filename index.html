@@ -289,9 +289,11 @@
                     songTitle.innerText = track.name;
                     artistName.innerText = (track.artists || []).map(a => a.name).join(', ');
                     const date = track.album?.release_date;
-                    releaseYear.innerText = "Año: " + (date ? date.split('-')[0] : 'N/A');
+                    const spotifyYear = date ? date.split('-')[0] : null;
+                    releaseYear.innerText = "Año: " + (spotifyYear || 'N/A');
                     statusLabel.innerText = "¿Qué canción es? Pulsa el ojo para desvelarla.";
                     maybeJump(track, data.progress_ms);
+                    refineYear(track, spotifyYear);
                 }
             } catch (err) {
                 console.error(err);
@@ -429,6 +431,46 @@
             }
             if (!synced) return null;
             return chorusFromLrc(synced, track.duration_ms);
+        }
+
+        // ---------- Año original de la canción (MusicBrainz) ----------
+        // Spotify da el año del ÁLBUM, que en recopilatorios y reediciones es posterior al año real de la canción.
+
+        async function findOriginalYear(track) {
+            const artist = (track.artists?.[0]?.name || '').replace(/["\\]/g, ' ');
+            const title = cleanTitle(track.name).replace(/["\\]/g, ' ');
+            if (!artist.trim() || !title.trim()) return null;
+
+            const query = `recording:"${title}" AND artistname:"${artist}"`;
+            const data = await fetchJson(
+                `https://musicbrainz.org/ws/2/recording?query=${encodeURIComponent(query)}&fmt=json&limit=15`,
+                5000
+            );
+            if (!data || !Array.isArray(data.recordings)) return null;
+
+            const wanted = normalizeLine(title);
+            const thisYear = new Date().getFullYear();
+            let best = null;
+            for (const r of data.recordings) {
+                if ((r.score || 0) < 90) continue;                                // coincidencia floja
+                if (normalizeLine(cleanTitle(r.title || '')) !== wanted) continue; // otra canción distinta
+                const dates = [r['first-release-date'], ...(r.releases || []).map(x => x.date)];
+                for (const d of dates) {
+                    const y = parseInt((d || '').slice(0, 4), 10);
+                    if (y >= 1900 && y <= thisYear && (best === null || y < best)) best = y;
+                }
+            }
+            return best;
+        }
+
+        // Si se encuentra un año original anterior al del álbum, lo sustituye
+        async function refineYear(track, spotifyYear) {
+            const originalYear = await findOriginalYear(track);
+            if (track.id !== lastTrackId || originalYear == null) return; // la canción cambió o no hay dato
+            const albumYear = parseInt(spotifyYear, 10);
+            // La canción nunca es posterior a su álbum: si el dato sale mayor, nos quedamos con el de Spotify
+            if (!isNaN(albumYear) && originalYear >= albumYear) return;
+            releaseYear.innerText = `Año: ${originalYear}` + (isNaN(albumYear) ? '' : ` (álbum: ${albumYear})`);
         }
 
         // ---------- Trozo de 20 s: pausa automática y botón para repetirlo ----------
